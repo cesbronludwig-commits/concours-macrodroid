@@ -15,8 +15,9 @@ jobs:
   scrape:
     runs-on: ubuntu-latest
     env:
-      DEMON_MAX_PAGES: "2"
-      CDN_MAX_PAGES: "3"
+      # 0 = pagination automatique (ne rate aucun concours récent sur les pages suivantes)
+      DEMON_MAX_PAGES: "0"
+      CDN_MAX_PAGES: "0"
       MAX_AGE_DAYS: "7"
       # Passer à "1" si tu veux que "Partagez" mette republie = "Oui"
       COUNT_PARTAGE_AS_REPUBLIE: "0"
@@ -33,6 +34,9 @@ jobs:
 
       - name: Installer les dépendances
         run: pip install -r requirements.txt
+
+      - name: Lancer les tests unitaires
+        run: python -m unittest discover -s tests -v
 
       - name: Exécuter le scraper
         run: python scraper.py

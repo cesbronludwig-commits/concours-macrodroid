@@ -57,8 +57,10 @@ CDN_BASE = "https://www.concours-du-net.com"
 USER_AGENT = "Mozilla/5.0 (compatible; PersonalMacroDroidContestReader/1.0)"
 TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "0.6"))
-DEMON_MAX_PAGES = int(os.getenv("DEMON_MAX_PAGES", "2"))
-CDN_MAX_PAGES = int(os.getenv("CDN_MAX_PAGES", "3"))
+# 0 = pagination automatique (avec plafond de sécurité)
+DEMON_MAX_PAGES = int(os.getenv("DEMON_MAX_PAGES", "0"))
+CDN_MAX_PAGES = int(os.getenv("CDN_MAX_PAGES", "0"))
+AUTO_PAGES_HARD_CAP = int(os.getenv("AUTO_PAGES_HARD_CAP", "15"))
 # Supprime les concours publiés / détectés depuis plus de MAX_AGE_DAYS jours (0 = désactivé)
 MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "7"))
 # Si COUNT_PARTAGE_AS_REPUBLIE=1, "Partagez" compte aussi comme republie="Oui"
@@ -175,6 +177,14 @@ def parse_date_fr(text: str) -> tuple[str, date | None]:
         return "", None
 
 
+QUOTED_RE = re.compile(r'[«"][^»"]*[»"]')
+
+
+def _strip_quoted_comment(text: str) -> str:
+    """Retire le texte entre guillemets pour éviter les faux positifs sur les mots-clés."""
+    return QUOTED_RE.sub("", text or "")
+
+
 def parse_published_date_fr(text: str, today: date) -> tuple[str, date | None]:
     """Parse 'Ajouté le DD/MM/YYYY', 'Publié aujourd'hui', 'hier', 'il y a X jours', etc."""
     if not text:
@@ -184,7 +194,7 @@ def parse_published_date_fr(text: str, today: date) -> tuple[str, date | None]:
         return date_str, dt
 
     low = text.lower()
-    if "aujourd" in low:
+    if "aujourd" in low or re.search(r"il\s+y\s+a\s+\d+\s*(?:heure|minute|seconde)", low):
         return today.strftime("%d/%m/%Y"), today
     if "hier" in low:
         d = today - timedelta(days=1)
@@ -206,7 +216,7 @@ def parse_published_date_fr(text: str, today: date) -> tuple[str, date | None]:
 
 def parse_amis(principe: str) -> int:
     """Estime le nombre d'amis à taguer / identifier depuis le texte Principe."""
-    p = (principe or "").lower()
+    p = _strip_quoted_comment(principe).lower()
     if not p:
         return 0
 
@@ -242,10 +252,13 @@ def parse_amis(principe: str) -> int:
 
 def parse_nb_suivre(principe: str) -> int:
     """Extrait le nombre de comptes à suivre depuis le texte Principe."""
-    p = (principe or "").lower()
+    p = _strip_quoted_comment(principe).lower()
     if not p:
         return 0
-    m = re.search(r"(?:suivez|suivre|abonnez[- ]vous\s+[àa]|s['’]abonner\s+[àa])\s+(\d+)\s*compte", p)
+    m = re.search(
+        r"(?:suivez|suivre|abonnez[- ]vous\s+[àa]|s['’]abonner\s+[àa])\s+(\d+)\s*compte",
+        p,
+    )
     if m:
         return int(m.group(1))
     if any(k in p for k in ("suivez le compte", "suivre", "s'abonner", "s’abonner", "abonnez-vous")):
@@ -263,28 +276,40 @@ def parse_instruction(principe: str) -> str:
     m_quoted = re.search(r'commentez\s+[«"]([^»"]+)[»"]', principe, re.IGNORECASE)
     if m_quoted:
         notes.append(m_quoted.group(1).strip())
+    elif "calendrier de l'avent" in principe.lower() or "calendrier de l’avent" in principe.lower():
+        notes.append("Calendrier de l'Avent (règle variable selon le jour)")
     else:
-        # Ex: "Commentez les personnes avec qui vous partiriez"
-        m_plain = re.search(r"commentez\s+([^+.]+)", principe, re.IGNORECASE)
+        # Ex: "Commentez les personnes avec qui vous partiriez", "Commentez avec #Payet"
+        m_plain = re.search(r"commentez\s+([^+.,;]+)", principe, re.IGNORECASE)
         if m_plain:
             val = m_plain.group(1).strip()
             if val:
                 notes.append(val)
 
-    low = principe.lower()
-    if "enregistr" in low:
+    # Mots-clés structurels cherchés HORS guillemets pour éviter les faux positifs
+    # (ex: Commentez "avec qui vous rêvez de partager cette escapade")
+    structural = _strip_quoted_comment(principe).lower()
+    if "enregistr" in structural:
         notes.append("Enregistrer la publication")
-    if "story" in low:
+    if "story" in structural:
         notes.append("Partager en story")
-    elif "partag" in low and "republi" not in low:
-        notes.append("Partager la publication")
+    elif "partag" in structural and "republi" not in structural:
+        # Ne pas dupliquer si déjà dans le texte "calendrier de l'avent"
+        if not any("calendrier de l'avent" in n.lower() for n in notes):
+            notes.append("Partager la publication")
+    if re.search(r"\b\d+\s*question", structural):
+        notes.append("Répondre à une question")
+    if "compte public" in structural:
+        notes.append("Compte public requis")
+    if "tous les jours" in structural:
+        notes.append("Participation quotidienne")
 
     return " ; ".join(notes)
 
 
 def parse_republie(principe: str) -> str:
-    """Détermine si un repost/story est demandé."""
-    p = (principe or "").lower()
+    """Détermine si un repost/story est demandé (hors texte entre guillemets)."""
+    p = _strip_quoted_comment(principe).lower()
     keywords = ["republi", "repost", "story"]
     if COUNT_PARTAGE_AS_REPUBLIE:
         keywords.append("partag")
@@ -316,9 +341,14 @@ def scrape_ledemondujeu(session: requests.Session, today: date) -> list[dict[str
     est lue directement dans l'attribut onClick de la fiche.
     """
     items: list[dict[str, Any]] = []
-    max_pages = max(1, DEMON_MAX_PAGES)
+    auto_mode = DEMON_MAX_PAGES <= 0
+    max_pages = AUTO_PAGES_HARD_CAP if auto_mode else DEMON_MAX_PAGES
+    detected_last_page: int | None = None
 
     for page in range(1, max_pages + 1):
+        if detected_last_page is not None and page > detected_last_page:
+            break
+
         url = f"{DEMON_BASE}/concours-instagram-{page}.html"
         log.info("Le Démon du Jeu — page %d : %s", page, url)
         try:
@@ -328,6 +358,16 @@ def scrape_ledemondujeu(session: requests.Session, today: date) -> list[dict[str
             break
 
         soup = BeautifulSoup(page_html, "html.parser")
+        if auto_mode and detected_last_page is None:
+            page_nums = [
+                int(m.group(1))
+                for a in soup.select("a[href*='concours-instagram-']")
+                if (m := re.search(r"concours-instagram-(\d+)\.html", a.get("href", "")))
+            ]
+            if page_nums:
+                detected_last_page = min(max(page_nums), AUTO_PAGES_HARD_CAP)
+                log.info("  -> pagination détectée : %d pages", detected_last_page)
+
         articles = soup.select("article.bloc-article")
         log.info("  -> %d fiches trouvées", len(articles))
         if not articles:
@@ -362,7 +402,7 @@ def scrape_ledemondujeu(session: requests.Session, today: date) -> list[dict[str
                     for svg in p_el.find_all("svg"):
                         svg.decompose()
                     principe = normalize_text(p_el.get_text(" ", strip=True))
-                elif "conditions" in heading:
+                elif "conditions" in heading or "réponse" in heading or "reponse" in heading:
                     continue
                 elif not description:
                     description = normalize_text(p_el.get_text(" ", strip=True))
@@ -401,7 +441,7 @@ def scrape_ledemondujeu(session: requests.Session, today: date) -> list[dict[str
                 }
             )
 
-        if page < max_pages:
+        if page < max_pages and (detected_last_page is None or page < detected_last_page):
             time.sleep(REQUEST_DELAY)
 
     return items
@@ -441,7 +481,8 @@ def scrape_concours_du_net(
 ) -> list[dict[str, Any]]:
     """Parse les pages concours-instagram de concours-du-net.com."""
     items: list[dict[str, Any]] = []
-    max_pages = max(1, CDN_MAX_PAGES)
+    auto_mode = CDN_MAX_PAGES <= 0
+    max_pages = AUTO_PAGES_HARD_CAP if auto_mode else CDN_MAX_PAGES
 
     for page in range(1, max_pages + 1):
         url = (
@@ -462,6 +503,7 @@ def scrape_concours_du_net(
         if not cards:
             break
 
+        page_has_recent = False
         for card in cards:
             org_el = card.select_one('a[href^="/concours-organisateur-"]')
             publiant = normalize_text(org_el.get_text(" ", strip=True) if org_el else "")
@@ -476,6 +518,13 @@ def scrape_concours_du_net(
                 # Garde seulement la portion avant "Fin le"
                 pub_chunk = re.split(r"\bFin le\b", m_pub.group(1), flags=re.IGNORECASE)[0]
                 pub_date_str, pub_date_obj = parse_published_date_fr(pub_chunk, today)
+
+            # Évite d'appeler /track.php inutilement sur des fiches déjà trop vieilles ou expirées
+            if date_obj is not None and date_obj < today:
+                continue
+            if MAX_AGE_DAYS > 0 and pub_date_obj is not None and (today - pub_date_obj).days > MAX_AGE_DAYS:
+                continue
+            page_has_recent = True
 
             description = ""
             principe = ""
@@ -525,6 +574,11 @@ def scrape_concours_du_net(
                     "_richness": 1,
                 }
             )
+
+        # Arrêt anticipé en mode auto dès qu'une page entière est trop vieille
+        if auto_mode and MAX_AGE_DAYS > 0 and not page_has_recent:
+            log.info("  -> aucune fiche <= %dj sur la page %d, arrêt anticipé.", MAX_AGE_DAYS, page)
+            break
 
         if page < max_pages:
             time.sleep(REQUEST_DELAY)
