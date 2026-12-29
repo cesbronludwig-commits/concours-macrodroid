@@ -6,18 +6,22 @@ Sources :
   - https://www.ledemondujeu.com/concours-instagram-1.html
   - https://www.concours-du-net.com/concours-instagram
 
-Sorties JSON (format exact attendu par MacroDroid) :
-  - concours.json : tableau JSON de tous les concours actifs (non expirés),
-                    dédupliqués et triés par date de fin croissante.
+Sorties JSON (format compatible MacroDroid) :
+  - concours.json : tableau JSON de tous les concours actifs (non expirés et
+                    ajoutés depuis <= 7 jours), dédupliqués et triés par date
+                    de fin croissante.
   - nouveaux.json : uniquement les concours jamais vus lors des exécutions
                     précédentes (pratique pour ne pas re-traiter les mêmes).
   - cache_cdn_urls.json : cache des redirections /track.php de concours-du-net
                           pour éviter de solliciter le site inutilement.
-  - seen_keys.json : historique des clés de concours déjà vus.
+  - seen_keys.json : historique des IDs de concours déjà vus.
+  - first_seen.json : date de première détection de chaque ID (filet de
+                      sécurité pour la suppression après MAX_AGE_DAYS jours).
 """
 
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import json
 import logging
@@ -25,7 +29,7 @@ import os
 import re
 import sys
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -45,6 +49,7 @@ CONCOURS_PATH = BASE_DIR / "concours.json"
 NOUVEAUX_PATH = BASE_DIR / "nouveaux.json"
 CACHE_CDN_PATH = BASE_DIR / "cache_cdn_urls.json"
 SEEN_KEYS_PATH = BASE_DIR / "seen_keys.json"
+FIRST_SEEN_PATH = BASE_DIR / "first_seen.json"
 
 DEMON_BASE = "https://www.ledemondujeu.com"
 CDN_BASE = "https://www.concours-du-net.com"
@@ -54,6 +59,8 @@ TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "0.6"))
 DEMON_MAX_PAGES = int(os.getenv("DEMON_MAX_PAGES", "2"))
 CDN_MAX_PAGES = int(os.getenv("CDN_MAX_PAGES", "3"))
+# Supprime les concours publiés / détectés depuis plus de MAX_AGE_DAYS jours (0 = désactivé)
+MAX_AGE_DAYS = int(os.getenv("MAX_AGE_DAYS", "7"))
 # Si COUNT_PARTAGE_AS_REPUBLIE=1, "Partagez" compte aussi comme republie="Oui"
 COUNT_PARTAGE_AS_REPUBLIE = os.getenv("COUNT_PARTAGE_AS_REPUBLIE", "0") == "1"
 
@@ -133,7 +140,7 @@ IG_PROFILE_RE = re.compile(
 
 
 def extract_ig_info(url: str) -> tuple[str, str]:
-    """Retourne (dedup_key, handle) depuis une URL Instagram normalisée."""
+    """Retourne (id_unique, handle) depuis une URL Instagram normalisée."""
     if not url:
         return "", ""
     m = IG_POST_RE.search(url)
@@ -142,16 +149,18 @@ def extract_ig_info(url: str) -> tuple[str, str]:
         if handle.lower() in RESERVED_IG_SEGMENTS:
             handle = ""
         code = m.group("code")
-        return f"ig:{code}", handle
+        return code, handle
 
     m_prof = IG_PROFILE_RE.search(url)
     if m_prof:
         handle = m_prof.group("handle") or ""
         if handle.lower() in RESERVED_IG_SEGMENTS:
             handle = ""
-        return (f"ig_profile:{handle.lower()}" if handle else url.lower()), handle
+        if handle:
+            return f"profile_{handle.lower()}", handle
 
-    return url.lower(), ""
+    digest = hashlib.sha1(url.lower().encode("utf-8")).hexdigest()[:12]
+    return f"url_{digest}", ""
 
 
 def parse_date_fr(text: str) -> tuple[str, date | None]:
@@ -164,6 +173,35 @@ def parse_date_fr(text: str) -> tuple[str, date | None]:
         return f"{day:02d}/{month:02d}/{year:04d}", dt
     except ValueError:
         return "", None
+
+
+def parse_published_date_fr(text: str, today: date) -> tuple[str, date | None]:
+    """Parse 'Ajouté le DD/MM/YYYY', 'Publié aujourd'hui', 'hier', 'il y a X jours', etc."""
+    if not text:
+        return "", None
+    date_str, dt = parse_date_fr(text)
+    if dt is not None:
+        return date_str, dt
+
+    low = text.lower()
+    if "aujourd" in low:
+        return today.strftime("%d/%m/%Y"), today
+    if "hier" in low:
+        d = today - timedelta(days=1)
+        return d.strftime("%d/%m/%Y"), d
+    m_days = re.search(r"il\s+y\s+a\s+(\d+)\s*jour", low)
+    if m_days:
+        d = today - timedelta(days=int(m_days.group(1)))
+        return d.strftime("%d/%m/%Y"), d
+    m_weeks = re.search(r"il\s+y\s+a\s+(\d+)\s*semaine", low)
+    if m_weeks:
+        d = today - timedelta(weeks=int(m_weeks.group(1)))
+        return d.strftime("%d/%m/%Y"), d
+    m_months = re.search(r"il\s+y\s+a\s+(\d+)\s*mois", low)
+    if m_months:
+        d = today - timedelta(days=30 * int(m_months.group(1)))
+        return d.strftime("%d/%m/%Y"), d
+    return "", None
 
 
 def parse_amis(principe: str) -> int:
@@ -202,6 +240,48 @@ def parse_amis(principe: str) -> int:
     return 0
 
 
+def parse_nb_suivre(principe: str) -> int:
+    """Extrait le nombre de comptes à suivre depuis le texte Principe."""
+    p = (principe or "").lower()
+    if not p:
+        return 0
+    m = re.search(r"(?:suivez|suivre|abonnez[- ]vous\s+[àa]|s['’]abonner\s+[àa])\s+(\d+)\s*compte", p)
+    if m:
+        return int(m.group(1))
+    if any(k in p for k in ("suivez le compte", "suivre", "s'abonner", "s’abonner", "abonnez-vous")):
+        return 1
+    return 0
+
+
+def parse_instruction(principe: str) -> str:
+    """Extrait une instruction particulière (commentaire demandé, enregistrement, etc.)."""
+    if not principe:
+        return ""
+    notes: list[str] = []
+
+    # Texte entre guillemets après "Commentez"
+    m_quoted = re.search(r'commentez\s+[«"]([^»"]+)[»"]', principe, re.IGNORECASE)
+    if m_quoted:
+        notes.append(m_quoted.group(1).strip())
+    else:
+        # Ex: "Commentez les personnes avec qui vous partiriez"
+        m_plain = re.search(r"commentez\s+([^+.]+)", principe, re.IGNORECASE)
+        if m_plain:
+            val = m_plain.group(1).strip()
+            if val:
+                notes.append(val)
+
+    low = principe.lower()
+    if "enregistr" in low:
+        notes.append("Enregistrer la publication")
+    if "story" in low:
+        notes.append("Partager en story")
+    elif "partag" in low and "republi" not in low:
+        notes.append("Partager la publication")
+
+    return " ; ".join(notes)
+
+
 def parse_republie(principe: str) -> str:
     """Détermine si un repost/story est demandé."""
     p = (principe or "").lower()
@@ -229,7 +309,7 @@ def fetch_html(session: requests.Session, url: str) -> str:
     return resp.text
 
 
-def scrape_ledemondujeu(session: requests.Session) -> list[dict[str, Any]]:
+def scrape_ledemondujeu(session: requests.Session, today: date) -> list[dict[str, Any]]:
     """
     Parse les pages concours-instagram-{n}.html de ledemondujeu.com.
     N'accède jamais à /toconc.php (respecte robots.txt) : l'URL Instagram
@@ -264,6 +344,12 @@ def scrape_ledemondujeu(session: requests.Session) -> list[dict[str, Any]]:
             date_el = art.select_one(".bloc-article-dates")
             date_str, date_obj = parse_date_fr(date_el.get_text(" ", strip=True) if date_el else "")
 
+            ajout_el = art.select_one(".bloc-article-dates-ajout")
+            pub_date_str, pub_date_obj = parse_published_date_fr(
+                ajout_el.get_text(" ", strip=True) if ajout_el else "",
+                today,
+            )
+
             description = ""
             principe = ""
             for h4 in art.select("h4.bloc-article-text-titre"):
@@ -292,18 +378,24 @@ def scrape_ledemondujeu(session: requests.Session) -> list[dict[str, Any]]:
             if not ig_url:
                 continue
 
-            dedup_key, handle = extract_ig_info(ig_url)
+            contest_id, handle = extract_ig_info(ig_url)
             items.append(
                 {
+                    "id": contest_id,
+                    "ajoute_le": pub_date_str,
                     "amis": parse_amis(principe),
                     "date": date_str,
                     "description": description,
+                    "instruction": parse_instruction(principe),
+                    "nb_suivre": parse_nb_suivre(principe),
+                    "principe": principe,
                     "publiant": publiant,
                     "republie": parse_republie(principe),
                     "suivre": handle,
                     "url": ig_url,
                     "_date_obj": date_obj,
-                    "_dedup_key": dedup_key,
+                    "_pub_date_obj": pub_date_obj,
+                    "_dedup_key": contest_id,
                     "_source": "ledemondujeu",
                     "_richness": 2,
                 }
@@ -345,6 +437,7 @@ def resolve_cdn_redirect(
 def scrape_concours_du_net(
     session: requests.Session,
     cdn_cache: dict[str, str],
+    today: date,
 ) -> list[dict[str, Any]]:
     """Parse les pages concours-instagram de concours-du-net.com."""
     items: list[dict[str, Any]] = []
@@ -377,6 +470,13 @@ def scrape_concours_du_net(
             m_fin = re.search(r"Fin le\s+(\d{2}/\d{2}/\d{4})", card_text)
             date_str, date_obj = parse_date_fr(m_fin.group(1) if m_fin else "")
 
+            pub_date_str, pub_date_obj = ("", None)
+            m_pub = re.search(r"(Publi[ée]\s+[^<]{3,40})", card_text, re.IGNORECASE)
+            if m_pub:
+                # Garde seulement la portion avant "Fin le"
+                pub_chunk = re.split(r"\bFin le\b", m_pub.group(1), flags=re.IGNORECASE)[0]
+                pub_date_str, pub_date_obj = parse_published_date_fr(pub_chunk, today)
+
             description = ""
             principe = ""
             for p_label in card.select("p"):
@@ -403,18 +503,24 @@ def scrape_concours_du_net(
             if not ig_url:
                 continue
 
-            dedup_key, handle = extract_ig_info(ig_url)
+            contest_id, handle = extract_ig_info(ig_url)
             items.append(
                 {
+                    "id": contest_id,
+                    "ajoute_le": pub_date_str,
                     "amis": parse_amis(principe),
                     "date": date_str,
                     "description": description,
+                    "instruction": parse_instruction(principe),
+                    "nb_suivre": parse_nb_suivre(principe),
+                    "principe": principe,
                     "publiant": publiant,
                     "republie": parse_republie(principe),
                     "suivre": handle,
                     "url": ig_url,
                     "_date_obj": date_obj,
-                    "_dedup_key": dedup_key,
+                    "_pub_date_obj": pub_date_obj,
+                    "_dedup_key": contest_id,
                     "_source": "concours-du-net",
                     "_richness": 1,
                 }
@@ -426,15 +532,20 @@ def scrape_concours_du_net(
     return items
 
 
-def merge_and_deduplicate(raw_items: list[dict[str, Any]], today: date) -> list[dict[str, Any]]:
-    """Filtre les concours expirés et déduplique par shortcode Instagram."""
+def merge_and_deduplicate(
+    raw_items: list[dict[str, Any]],
+    today: date,
+    first_seen: dict[str, str],
+) -> tuple[list[dict[str, Any]], int, int]:
+    """
+    Déduplique par identifiant unique et filtre :
+      - les concours expirés (date de clôture < aujourd'hui)
+      - les concours de plus de MAX_AGE_DAYS jours (via date d'ajout du site,
+        ou date de première détection en filet de sécurité)
+    """
     by_key: dict[str, dict[str, Any]] = {}
 
     for item in raw_items:
-        dt = item.get("_date_obj")
-        if dt is not None and dt < today:
-            continue
-
         key = item["_dedup_key"]
         existing = by_key.get(key)
         if existing is None:
@@ -448,28 +559,70 @@ def merge_and_deduplicate(raw_items: list[dict[str, Any]], today: date) -> list[
             if item["_richness"] > existing["_richness"]
             else (existing, item)
         )
-        for field in ("date", "description", "publiant", "suivre"):
+        for field in ("ajoute_le", "date", "description", "instruction", "principe", "publiant", "suivre"):
             if not primary.get(field) and secondary.get(field):
                 primary[field] = secondary[field]
         if primary.get("_date_obj") is None and secondary.get("_date_obj") is not None:
             primary["_date_obj"] = secondary["_date_obj"]
+        if primary.get("_pub_date_obj") is None and secondary.get("_pub_date_obj") is not None:
+            primary["_pub_date_obj"] = secondary["_pub_date_obj"]
+        elif primary.get("_pub_date_obj") is not None and secondary.get("_pub_date_obj") is not None:
+            # Conserve la date de publication la plus ancienne connue (évite qu'un repost cache l'âge réel)
+            if secondary["_pub_date_obj"] < primary["_pub_date_obj"]:
+                primary["_pub_date_obj"] = secondary["_pub_date_obj"]
+                primary["ajoute_le"] = secondary["ajoute_le"]
         if len(primary.get("url", "")) < len(secondary.get("url", "")) and secondary.get("suivre"):
             primary["url"] = secondary["url"]
         by_key[key] = primary
 
+    kept: list[dict[str, Any]] = []
+    dropped_expired = 0
+    dropped_too_old = 0
+
+    for key, item in by_key.items():
+        # Enregistre la date de première détection si inconnue
+        if key not in first_seen:
+            ref_pub = item.get("_pub_date_obj") or today
+            first_seen[key] = ref_pub.isoformat()
+
+        dt_end = item.get("_date_obj")
+        if dt_end is not None and dt_end < today:
+            dropped_expired += 1
+            continue
+
+        if MAX_AGE_DAYS > 0:
+            ref_date = item.get("_pub_date_obj")
+            if ref_date is None and key in first_seen:
+                try:
+                    ref_date = date.fromisoformat(first_seen[key])
+                except ValueError:
+                    ref_date = None
+            if ref_date is not None and (today - ref_date).days > MAX_AGE_DAYS:
+                dropped_too_old += 1
+                continue
+            if not item.get("ajoute_le") and ref_date is not None:
+                item["ajoute_le"] = ref_date.strftime("%d/%m/%Y")
+
+        kept.append(item)
+
     sorted_items = sorted(
-        by_key.values(),
+        kept,
         key=lambda x: (x["_date_obj"] or date.max, x["publiant"].lower(), x["url"]),
     )
-    return sorted_items
+    return sorted_items, dropped_expired, dropped_too_old
 
 
 def to_macrodroid_entry(item: dict[str, Any]) -> dict[str, Any]:
-    """Produit exactement le dictionnaire attendu par MacroDroid."""
+    """Produit le dictionnaire structuré prêt à parser dans MacroDroid."""
     return {
+        "id": str(item["id"]),
+        "ajoute_le": str(item["ajoute_le"]),
         "amis": int(item["amis"]),
         "date": str(item["date"]),
         "description": str(item["description"]),
+        "instruction": str(item["instruction"]),
+        "nb_suivre": int(item["nb_suivre"]),
+        "principe": str(item["principe"]),
         "publiant": str(item["publiant"]),
         "republie": str(item["republie"]),
         "suivre": str(item["suivre"]),
@@ -479,28 +632,49 @@ def to_macrodroid_entry(item: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> int:
     today = datetime.now(PARIS_TZ).date()
-    log.info("Démarrage (date Europe/Paris : %s)", today.isoformat())
+    log.info("Démarrage (date Europe/Paris : %s, MAX_AGE_DAYS=%d)", today.isoformat(), MAX_AGE_DAYS)
 
     cdn_cache: dict[str, str] = load_json(CACHE_CDN_PATH, {})
     seen_keys: set[str] = set(load_json(SEEN_KEYS_PATH, []))
+    first_seen: dict[str, str] = load_json(FIRST_SEEN_PATH, {})
 
     session = build_session()
-    demon_items = scrape_ledemondujeu(session)
-    cdn_items = scrape_concours_du_net(session, cdn_cache)
+    demon_items = scrape_ledemondujeu(session, today)
+    cdn_items = scrape_concours_du_net(session, cdn_cache, today)
 
     log.info("Brut : %d (Le Démon du Jeu) + %d (Concours-du-Net)", len(demon_items), len(cdn_items))
     if not demon_items and not cdn_items:
         log.error("Aucun concours récupéré (panne réseau ou changement HTML) ; fichiers conservés.")
         return 1
 
-    active_items = merge_and_deduplicate(demon_items + cdn_items, today)
+    active_items, dropped_expired, dropped_too_old = merge_and_deduplicate(
+        demon_items + cdn_items,
+        today,
+        first_seen,
+    )
     macrodroid_all = [to_macrodroid_entry(x) for x in active_items]
 
-    new_items = [x for x in active_items if x["_dedup_key"] not in seen_keys]
+    # Normalise aussi les anciens formats ig:/ig_profile: avant de calculer nouveaux.json
+    normalized_seen: set[str] = set()
+    for k in seen_keys:
+        if k.startswith("ig:"):
+            normalized_seen.add(k[3:])
+        elif k.startswith("ig_profile:"):
+            normalized_seen.add("profile_" + k[len("ig_profile:"):])
+        else:
+            normalized_seen.add(k)
+
+    new_items = [x for x in active_items if x["_dedup_key"] not in normalized_seen]
     macrodroid_new = [to_macrodroid_entry(x) for x in new_items]
 
-    # Met à jour l'historique des concours déjà vus
-    all_keys = sorted(seen_keys | {x["_dedup_key"] for x in active_items})
+    # Met à jour l'historique des IDs déjà vus
+    all_keys = sorted(normalized_seen | {x["_dedup_key"] for x in active_items})
+
+    # Purge douce de first_seen (> 60 jours) pour éviter qu'il grossisse indéfiniment
+    cutoff_prune = (today - timedelta(days=max(MAX_AGE_DAYS + 30, 60))).isoformat()
+    first_seen = {
+        k: v for k, v in sorted(first_seen.items()) if v >= cutoff_prune
+    }
 
     # Nettoie le cache CDN si trop grand (garde les 2000 dernières entrées)
     if len(cdn_cache) > 2000:
@@ -510,11 +684,15 @@ def main() -> int:
     save_json(NOUVEAUX_PATH, macrodroid_new)
     save_json(CACHE_CDN_PATH, cdn_cache)
     save_json(SEEN_KEYS_PATH, all_keys)
+    save_json(FIRST_SEEN_PATH, first_seen)
 
     log.info(
-        "Terminé : %d concours actifs (%d nouveaux). Taille concours.json = %d octets.",
+        "Terminé : %d concours actifs (%d nouveaux, %d expirés retirés, %d > %dj retirés). Taille concours.json = %d octets.",
         len(macrodroid_all),
         len(macrodroid_new),
+        dropped_expired,
+        dropped_too_old,
+        MAX_AGE_DAYS,
         CONCOURS_PATH.stat().st_size,
     )
     return 0

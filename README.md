@@ -13,18 +13,23 @@ Tableau JSON où chaque entrée correspond à un dictionnaire `concours[i]` :
 ```json
 [
   {
+    "id": "DhQbYY1tP10",
+    "ajoute_le": "29/12/2026",
     "amis": 1,
-    "date": "31/12/2026",
-    "description": "1 séjour de 8 jours pour 4 personnes...",
-    "publiant": "tossit",
+    "date": "03/01/2027",
+    "description": "...",
+    "instruction": "en indiquant le cadeau qui vous fait envie",
+    "nb_suivre": 1,
+    "principe": "Suivez le compte + Taguez 1 ami(e) + Commentez \"en indiquant le cadeau qui vous fait envie\"",
+    "publiant": "qwetch",
     "republie": "Non",
-    "suivre": "tossit_game",
-    "url": "https://www.instagram.com/tossit_game/p/Dg0EtovlznJ/"
+    "suivre": "qwetch.official",
+    "url": "https://www.instagram.com/qwetch.official/p/DhQbYY1tP10/"
   }
 ]
 ```
 
-- `concours.json` : tous les concours **actifs** (non expirés), dédupliqués par post Instagram et triés par date de fin croissante.
+- `concours.json` : tous les concours **actifs** (non expirés et publiés depuis **≤ 7 jours**), dédupliqués par `id` unique et triés par date de fin croissante.
 - `nouveaux.json` : uniquement les concours **jamais vus** lors de l'exécution précédente.
 
 ## Utilisation dans MacroDroid
@@ -35,15 +40,16 @@ Dans ta macro (à 12h00 ou plus souvent), remplace tes `HTTP GET` actuels par un
 https://raw.githubusercontent.com/cesbronludwig-commits/concours-macrodroid/main/concours.json
 ```
 
-(ou `nouveaux.json` si tu ne veux traiter que les nouveautés), puis parse le JSON directement dans ton tableau `concours`.
+(ou `nouveaux.json` si tu ne veux traiter que les nouveautés), puis parse le JSON directement dans ton tableau `concours`. Utilise `concours[i][id]` dans un dictionnaire `deja_faits` côté MacroDroid pour ne jamais refaire deux fois le même concours.
 
-> **Astuce** : si le dépôt est **public**, l'URL `raw.githubusercontent.com` fonctionne sans aucun jeton. S'il est **privé**, il faut ajouter un en-tête `Authorization: Bearer <token>` dans l'action HTTP GET de MacroDroid.
+> **Astuce** : le dépôt est **public**, donc l'URL `raw.githubusercontent.com` fonctionne sans aucun jeton.
 
 ## Configuration
 
 Variables modifiables dans `.github/workflows/scrape.yml` :
 - `DEMON_MAX_PAGES` (défaut `2`) : nombre de pages à lire sur Le Démon du Jeu (~50 concours/page).
 - `CDN_MAX_PAGES` (défaut `3`) : nombre de pages à lire sur Concours-du-Net (~12 concours/page).
+- `MAX_AGE_DAYS` (défaut `7`) : supprime automatiquement les concours de plus de 7 jours (`0` pour désactiver).
 - `COUNT_PARTAGE_AS_REPUBLIE` (défaut `0`) : mettre à `1` si tu veux que la mention « Partagez » passe `republie` à `"Oui"`.
 
 ## Fréquence (GitHub Actions)

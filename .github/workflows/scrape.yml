@@ -17,6 +17,7 @@ jobs:
     env:
       DEMON_MAX_PAGES: "2"
       CDN_MAX_PAGES: "3"
+      MAX_AGE_DAYS: "7"
       # Passer à "1" si tu veux que "Partagez" mette republie = "Oui"
       COUNT_PARTAGE_AS_REPUBLIE: "0"
 
@@ -40,7 +41,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add concours.json nouveaux.json cache_cdn_urls.json seen_keys.json
+          git add concours.json nouveaux.json cache_cdn_urls.json seen_keys.json first_seen.json
           if git diff --cached --quiet; then
             echo "Aucun changement à publier."
           else
