@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+Scraper quotidien des concours Instagram pour MacroDroid.
+
+Sources :
+  - https://www.ledemondujeu.com/concours-instagram-1.html
+  - https://www.concours-du-net.com/concours-instagram
+
+Sorties JSON (format exact attendu par MacroDroid) :
+  - concours.json : tableau JSON de tous les concours actifs (non expirés),
+                    dédupliqués et triés par date de fin croissante.
+  - nouveaux.json : uniquement les concours jamais vus lors des exécutions
+                    précédentes (pratique pour ne pas re-traiter les mêmes).
+  - cache_cdn_urls.json : cache des redirections /track.php de concours-du-net
+                          pour éviter de solliciter le site inutilement.
+  - seen_keys.json : historique des clés de concours déjà vus.
+"""
+
+from __future__ import annotations
+
+import html as html_lib
+import json
+import logging
+import os
+import re
+import sys
+import time
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
+
+import requests
+from bs4 import BeautifulSoup
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent
+CONCOURS_PATH = BASE_DIR / "concours.json"
+NOUVEAUX_PATH = BASE_DIR / "nouveaux.json"
+CACHE_CDN_PATH = BASE_DIR / "cache_cdn_urls.json"
+SEEN_KEYS_PATH = BASE_DIR / "seen_keys.json"
+
+DEMON_BASE = "https://www.ledemondujeu.com"
+CDN_BASE = "https://www.concours-du-net.com"
+
+USER_AGENT = "Mozilla/5.0 (compatible; PersonalMacroDroidContestReader/1.0)"
+TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
+REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "0.6"))
+DEMON_MAX_PAGES = int(os.getenv("DEMON_MAX_PAGES", "2"))
+CDN_MAX_PAGES = int(os.getenv("CDN_MAX_PAGES", "3"))
+# Si COUNT_PARTAGE_AS_REPUBLIE=1, "Partagez" compte aussi comme republie="Oui"
+COUNT_PARTAGE_AS_REPUBLIE = os.getenv("COUNT_PARTAGE_AS_REPUBLIE", "0") == "1"
+
+PARIS_TZ = ZoneInfo("Europe/Paris")
+RESERVED_IG_SEGMENTS = {
+    "p",
+    "reel",
+    "reels",
+    "tv",
+    "stories",
+    "explore",
+    "accounts",
+    "share",
+}
+
+DATE_RE = re.compile(r"\b(\d{2})/(\d{2})/(\d{4})\b")
+TRACK_EVENT_RE = re.compile(
+    r"_trackEvent['\"]\s*,\s*['\"][^'\"]*['\"]\s*,\s*['\"]([^'\"]+)['\"]"
+)
+IG_POST_RE = re.compile(
+    r"instagram\.com/(?:(?P<handle>[A-Za-z0-9._]+)/)?(?P<kind>p|reel|reels|tv)/(?P<code>[A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        log.warning("Impossible de lire %s (%s), valeur par défaut utilisée.", path.name, exc)
+        return default
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def normalize_text(text: str) -> str:
+    if not text:
+        return ""
+    text = html_lib.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_instagram_url(raw_url: str) -> str:
+    """Normalise une URL Instagram (https://, sans query string, slash final)."""
+    if not raw_url:
+        return ""
+    url = raw_url.strip()
+    if url.startswith("/www.instagram.com") or url.startswith("/instagram.com"):
+        url = "https:/" + url
+    elif url.startswith("www.instagram.com") or url.startswith("instagram.com"):
+        url = "https://" + url
+    elif url.startswith("//"):
+        url = "https:" + url
+
+    parts = urlsplit(url)
+    if "instagram.com" not in parts.netloc.lower():
+        return ""
+
+    netloc = "www.instagram.com"
+    path = parts.path
+    if not path.endswith("/"):
+        path += "/"
+    return urlunsplit(("https", netloc, path, "", ""))
+
+
+IG_PROFILE_RE = re.compile(
+    r"instagram\.com/(?P<handle>[A-Za-z0-9._]+)/?$",
+    re.IGNORECASE,
+)
+
+
+def extract_ig_info(url: str) -> tuple[str, str]:
+    """Retourne (dedup_key, handle) depuis une URL Instagram normalisée."""
+    if not url:
+        return "", ""
+    m = IG_POST_RE.search(url)
+    if m:
+        handle = m.group("handle") or ""
+        if handle.lower() in RESERVED_IG_SEGMENTS:
+            handle = ""
+        code = m.group("code")
+        return f"ig:{code}", handle
+
+    m_prof = IG_PROFILE_RE.search(url)
+    if m_prof:
+        handle = m_prof.group("handle") or ""
+        if handle.lower() in RESERVED_IG_SEGMENTS:
+            handle = ""
+        return (f"ig_profile:{handle.lower()}" if handle else url.lower()), handle
+
+    return url.lower(), ""
+
+
+def parse_date_fr(text: str) -> tuple[str, date | None]:
+    m = DATE_RE.search(text or "")
+    if not m:
+        return "", None
+    day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        dt = date(year, month, day)
+        return f"{day:02d}/{month:02d}/{year:04d}", dt
+    except ValueError:
+        return "", None
+
+
+def parse_amis(principe: str) -> int:
+    """Estime le nombre d'amis à taguer / identifier depuis le texte Principe."""
+    p = (principe or "").lower()
+    if not p:
+        return 0
+
+    m = re.search(r"tagu\w*\s+(\d+)\s*ami", p)
+    if m:
+        return int(m.group(1))
+
+    m = re.search(r"(\d+)\s*(?:ami|personne|contact|compte\s+d['’]ami)", p)
+    if m and any(k in p for k in ("tagu", "identifi", "mentionn", "comment")):
+        return int(m.group(1))
+
+    if re.search(r"\b(?:un|une)\s+ami", p) and any(k in p for k in ("tagu", "identifi", "mentionn")):
+        return 1
+
+    if any(
+        kw in p
+        for kw in (
+            "taguez des ami",
+            "taguer des ami",
+            "taguer...",
+            "personnes avec qui",
+            "personne avec qui",
+            "identifiez des ami",
+            "identifiez vos ami",
+            "mentionnez des ami",
+            "tagu",
+        )
+    ):
+        return 1
+
+    return 0
+
+
+def parse_republie(principe: str) -> str:
+    """Détermine si un repost/story est demandé."""
+    p = (principe or "").lower()
+    keywords = ["republi", "repost", "story"]
+    if COUNT_PARTAGE_AS_REPUBLIE:
+        keywords.append("partag")
+    return "Oui" if any(k in p for k in keywords) else "Non"
+
+
+def build_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.5",
+        }
+    )
+    return session
+
+
+def fetch_html(session: requests.Session, url: str) -> str:
+    resp = session.get(url, timeout=TIMEOUT)
+    resp.raise_for_status()
+    resp.encoding = resp.encoding or "utf-8"
+    return resp.text
+
+
+def scrape_ledemondujeu(session: requests.Session) -> list[dict[str, Any]]:
+    """
+    Parse les pages concours-instagram-{n}.html de ledemondujeu.com.
+    N'accède jamais à /toconc.php (respecte robots.txt) : l'URL Instagram
+    est lue directement dans l'attribut onClick de la fiche.
+    """
+    items: list[dict[str, Any]] = []
+    max_pages = max(1, DEMON_MAX_PAGES)
+
+    for page in range(1, max_pages + 1):
+        url = f"{DEMON_BASE}/concours-instagram-{page}.html"
+        log.info("Le Démon du Jeu — page %d : %s", page, url)
+        try:
+            page_html = fetch_html(session, url)
+        except Exception as exc:
+            log.error("Erreur sur %s : %s", url, exc)
+            break
+
+        soup = BeautifulSoup(page_html, "html.parser")
+        articles = soup.select("article.bloc-article")
+        log.info("  -> %d fiches trouvées", len(articles))
+        if not articles:
+            break
+
+        for art in articles:
+            title_el = art.select_one("a[data-concours-nom]")
+            publiant = normalize_text(
+                title_el.get("data-concours-nom") or title_el.get_text(" ", strip=True)
+                if title_el
+                else ""
+            )
+
+            date_el = art.select_one(".bloc-article-dates")
+            date_str, date_obj = parse_date_fr(date_el.get_text(" ", strip=True) if date_el else "")
+
+            description = ""
+            principe = ""
+            for h4 in art.select("h4.bloc-article-text-titre"):
+                heading = normalize_text(h4.get_text(" ", strip=True)).lower()
+                p_el = h4.find_next_sibling("p", class_="bloc-article-text-text")
+                if not p_el:
+                    continue
+                if "principe" in heading:
+                    # Retire le texte interne du <svg> ("Concours sur Instagram")
+                    for svg in p_el.find_all("svg"):
+                        svg.decompose()
+                    principe = normalize_text(p_el.get_text(" ", strip=True))
+                elif "conditions" in heading:
+                    continue
+                elif not description:
+                    description = normalize_text(p_el.get_text(" ", strip=True))
+
+            raw_url = ""
+            link_el = art.select_one("a.toolbar-link[onclick]")
+            if link_el:
+                m = TRACK_EVENT_RE.search(link_el.get("onclick", ""))
+                if m:
+                    raw_url = m.group(1)
+
+            ig_url = normalize_instagram_url(raw_url)
+            if not ig_url:
+                continue
+
+            dedup_key, handle = extract_ig_info(ig_url)
+            items.append(
+                {
+                    "amis": parse_amis(principe),
+                    "date": date_str,
+                    "description": description,
+                    "publiant": publiant,
+                    "republie": parse_republie(principe),
+                    "suivre": handle,
+                    "url": ig_url,
+                    "_date_obj": date_obj,
+                    "_dedup_key": dedup_key,
+                    "_source": "ledemondujeu",
+                    "_richness": 2,
+                }
+            )
+
+        if page < max_pages:
+            time.sleep(REQUEST_DELAY)
+
+    return items
+
+
+def resolve_cdn_redirect(
+    session: requests.Session,
+    token: str,
+    cache: dict[str, str],
+) -> str:
+    """Résout /track.php?token=... via HEAD (sans suivre Instagram) avec cache."""
+    if token in cache:
+        return cache[token]
+
+    track_url = urljoin(CDN_BASE, f"/track.php?token={token}")
+    try:
+        resp = session.head(track_url, allow_redirects=False, timeout=TIMEOUT)
+        location = resp.headers.get("Location", "")
+        if not location and resp.status_code in (405, 403):
+            resp = session.get(track_url, allow_redirects=False, timeout=TIMEOUT, stream=True)
+            location = resp.headers.get("Location", "")
+            resp.close()
+        ig_url = normalize_instagram_url(location)
+        if ig_url:
+            cache[token] = ig_url
+        time.sleep(REQUEST_DELAY)
+        return ig_url
+    except Exception as exc:
+        log.warning("Échec de résolution pour token=%s : %s", token, exc)
+        return ""
+
+
+def scrape_concours_du_net(
+    session: requests.Session,
+    cdn_cache: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Parse les pages concours-instagram de concours-du-net.com."""
+    items: list[dict[str, Any]] = []
+    max_pages = max(1, CDN_MAX_PAGES)
+
+    for page in range(1, max_pages + 1):
+        url = (
+            f"{CDN_BASE}/concours-instagram"
+            if page == 1
+            else f"{CDN_BASE}/concours-instagram?page={page}"
+        )
+        log.info("Concours-du-Net — page %d : %s", page, url)
+        try:
+            page_html = fetch_html(session, url)
+        except Exception as exc:
+            log.error("Erreur sur %s : %s", url, exc)
+            break
+
+        soup = BeautifulSoup(page_html, "html.parser")
+        cards = soup.select("article.concours-card")
+        log.info("  -> %d fiches trouvées", len(cards))
+        if not cards:
+            break
+
+        for card in cards:
+            org_el = card.select_one('a[href^="/concours-organisateur-"]')
+            publiant = normalize_text(org_el.get_text(" ", strip=True) if org_el else "")
+
+            card_text = card.get_text(" ", strip=True)
+            m_fin = re.search(r"Fin le\s+(\d{2}/\d{2}/\d{4})", card_text)
+            date_str, date_obj = parse_date_fr(m_fin.group(1) if m_fin else "")
+
+            description = ""
+            principe = ""
+            for p_label in card.select("p"):
+                label = normalize_text(p_label.get_text(" ", strip=True)).lower()
+                if label == "lots à gagner":
+                    next_div = p_label.find_next_sibling("div")
+                    if next_div:
+                        description = normalize_text(next_div.get_text(" ", strip=True))
+                elif label == "principe":
+                    next_p = p_label.find_next_sibling("p")
+                    if next_p:
+                        principe = normalize_text(next_p.get_text(" ", strip=True))
+
+            part_el = card.select_one('a[href^="/track.php?token="]')
+            if not part_el:
+                continue
+            href = part_el.get("href", "")
+            m_tok = re.search(r"token=([A-Za-z0-9_-]+)", href)
+            if not m_tok:
+                continue
+            token = m_tok.group(1)
+
+            ig_url = resolve_cdn_redirect(session, token, cdn_cache)
+            if not ig_url:
+                continue
+
+            dedup_key, handle = extract_ig_info(ig_url)
+            items.append(
+                {
+                    "amis": parse_amis(principe),
+                    "date": date_str,
+                    "description": description,
+                    "publiant": publiant,
+                    "republie": parse_republie(principe),
+                    "suivre": handle,
+                    "url": ig_url,
+                    "_date_obj": date_obj,
+                    "_dedup_key": dedup_key,
+                    "_source": "concours-du-net",
+                    "_richness": 1,
+                }
+            )
+
+        if page < max_pages:
+            time.sleep(REQUEST_DELAY)
+
+    return items
+
+
+def merge_and_deduplicate(raw_items: list[dict[str, Any]], today: date) -> list[dict[str, Any]]:
+    """Filtre les concours expirés et déduplique par shortcode Instagram."""
+    by_key: dict[str, dict[str, Any]] = {}
+
+    for item in raw_items:
+        dt = item.get("_date_obj")
+        if dt is not None and dt < today:
+            continue
+
+        key = item["_dedup_key"]
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = item
+            continue
+
+        # Conserve la fiche la plus riche (Le Démon du Jeu prioritaire),
+        # tout en comblant d'éventuels champs vides.
+        primary, secondary = (
+            (item, existing)
+            if item["_richness"] > existing["_richness"]
+            else (existing, item)
+        )
+        for field in ("date", "description", "publiant", "suivre"):
+            if not primary.get(field) and secondary.get(field):
+                primary[field] = secondary[field]
+        if primary.get("_date_obj") is None and secondary.get("_date_obj") is not None:
+            primary["_date_obj"] = secondary["_date_obj"]
+        if len(primary.get("url", "")) < len(secondary.get("url", "")) and secondary.get("suivre"):
+            primary["url"] = secondary["url"]
+        by_key[key] = primary
+
+    sorted_items = sorted(
+        by_key.values(),
+        key=lambda x: (x["_date_obj"] or date.max, x["publiant"].lower(), x["url"]),
+    )
+    return sorted_items
+
+
+def to_macrodroid_entry(item: dict[str, Any]) -> dict[str, Any]:
+    """Produit exactement le dictionnaire attendu par MacroDroid."""
+    return {
+        "amis": int(item["amis"]),
+        "date": str(item["date"]),
+        "description": str(item["description"]),
+        "publiant": str(item["publiant"]),
+        "republie": str(item["republie"]),
+        "suivre": str(item["suivre"]),
+        "url": str(item["url"]),
+    }
+
+
+def main() -> int:
+    today = datetime.now(PARIS_TZ).date()
+    log.info("Démarrage (date Europe/Paris : %s)", today.isoformat())
+
+    cdn_cache: dict[str, str] = load_json(CACHE_CDN_PATH, {})
+    seen_keys: set[str] = set(load_json(SEEN_KEYS_PATH, []))
+
+    session = build_session()
+    demon_items = scrape_ledemondujeu(session)
+    cdn_items = scrape_concours_du_net(session, cdn_cache)
+
+    log.info("Brut : %d (Le Démon du Jeu) + %d (Concours-du-Net)", len(demon_items), len(cdn_items))
+    if not demon_items and not cdn_items:
+        log.error("Aucun concours récupéré (panne réseau ou changement HTML) ; fichiers conservés.")
+        return 1
+
+    active_items = merge_and_deduplicate(demon_items + cdn_items, today)
+    macrodroid_all = [to_macrodroid_entry(x) for x in active_items]
+
+    new_items = [x for x in active_items if x["_dedup_key"] not in seen_keys]
+    macrodroid_new = [to_macrodroid_entry(x) for x in new_items]
+
+    # Met à jour l'historique des concours déjà vus
+    all_keys = sorted(seen_keys | {x["_dedup_key"] for x in active_items})
+
+    # Nettoie le cache CDN si trop grand (garde les 2000 dernières entrées)
+    if len(cdn_cache) > 2000:
+        cdn_cache = dict(list(cdn_cache.items())[-2000:])
+
+    save_json(CONCOURS_PATH, macrodroid_all)
+    save_json(NOUVEAUX_PATH, macrodroid_new)
+    save_json(CACHE_CDN_PATH, cdn_cache)
+    save_json(SEEN_KEYS_PATH, all_keys)
+
+    log.info(
+        "Terminé : %d concours actifs (%d nouveaux). Taille concours.json = %d octets.",
+        len(macrodroid_all),
+        len(macrodroid_new),
+        CONCOURS_PATH.stat().st_size,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,49 @@
+name: Mise à jour des concours Instagram
+
+on:
+  schedule:
+    # 3 exécutions par jour (heures en UTC) :
+    # Hiver (UTC+1) : 07h50, 11h50, 17h50 (Europe/Paris)
+    # Été   (UTC+2) : 08h50, 12h50, 18h50 (Europe/Paris)
+    - cron: "50 6,10,16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    env:
+      DEMON_MAX_PAGES: "2"
+      CDN_MAX_PAGES: "3"
+      # Passer à "1" si tu veux que "Partagez" mette republie = "Oui"
+      COUNT_PARTAGE_AS_REPUBLIE: "0"
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Installer les dépendances
+        run: pip install -r requirements.txt
+
+      - name: Exécuter le scraper
+        run: python scraper.py
+
+      - name: Publier les fichiers mis à jour
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add concours.json nouveaux.json cache_cdn_urls.json seen_keys.json
+          if git diff --cached --quiet; then
+            echo "Aucun changement à publier."
+          else
+            git commit -m "chore: mise à jour concours ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
+          fi
