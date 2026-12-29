@@ -32,7 +32,7 @@ Tableau JSON où chaque entrée correspond à un dictionnaire `concours[i]` :
 Dans ta macro (à 12h00 ou plus souvent), remplace tes `HTTP GET` actuels par un **seul** `HTTP GET` vers :
 
 ```
-https://raw.githubusercontent.com/<TON_PSEUDO>/<TON_REPO>/main/concours.json
+https://raw.githubusercontent.com/cesbronludwig-commits/concours-macrodroid/main/concours.json
 ```
 
 (ou `nouveaux.json` si tu ne veux traiter que les nouveautés), puis parse le JSON directement dans ton tableau `concours`.
